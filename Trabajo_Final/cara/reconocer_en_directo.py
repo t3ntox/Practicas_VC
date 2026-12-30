@@ -22,15 +22,14 @@ RECONOCIMIENTOS = 5
 SEGUNDOS_PARA_ABRIR = 30
 
 
-def main(caras_medias=None, para_abrir=False):
-    """Sin argumentos reconoce a las personas guardadas; con caras_medias, solo a esa.
+def main(personas=None, para_abrir=False):
+    """Reconoce a las de personas ({nombre: caras_medias}) o, sin ellas, a todas.
 
-    Con para_abrir devuelve True al reconocer a la persona y False si no lo consigue.
+    Con para_abrir devuelve el nombre de quien ha reconocido (None si a nadie) y, si no,
+    la ultima foto con una cara rechazada (None si no se vio ninguna).
     """
-    if caras_medias is None:
+    if personas is None:
         personas = pe.cargar_personas()
-    else:
-        personas = {"Reconocido": caras_medias}
     if not personas:
         raise SystemExit("No hay ninguna persona registrada")
     modelo = rc.cargar_modelo()
@@ -39,7 +38,8 @@ def main(caras_medias=None, para_abrir=False):
     camara = cv2.VideoCapture(dc.CAMARA)
     numero = 0
     resultado = None  # ultimo texto y color; None si aun no hay
-    aciertos = deque(maxlen=RECONOCIMIENTOS)
+    reconocidos = deque(maxlen=RECONOCIMIENTOS)  # nombres; None si no era nadie
+    foto = None
     limite = time.monotonic() + SEGUNDOS_PARA_ABRIR
     try:
         if not camara.isOpened():
@@ -54,16 +54,20 @@ def main(caras_medias=None, para_abrir=False):
             if motivos:
                 # Se olvida el resultado: la siguiente cara puede ser de otra persona.
                 resultado = None
-                aciertos.clear()
+                reconocidos.clear()
+                if cara is not None:
+                    foto = fotograma.copy()  # antes de dibujar encima
                 textos, color = motivos, dc.ROJO
             else:
                 if resultado is None or numero % CADA_CUANTOS == 0:
                     vector = rc.calcular_vector(modelo, fotograma, cara)
                     nombre, valor = rc.identificar(vector, personas)
-                    aciertos.append(nombre is not None)
-                    if para_abrir and sum(aciertos) >= ACIERTOS:
-                        return True
+                    reconocidos.append(nombre)
+                    # Los aciertos tienen que ser todos de la misma persona.
+                    if para_abrir and nombre and reconocidos.count(nombre) >= ACIERTOS:
+                        return nombre, None
                     if nombre is None:
+                        foto = fotograma.copy()
                         resultado = f"No registrado ({valor:.0%})", dc.ROJO
                     else:
                         resultado = f"{nombre} ({valor:.0%})", dc.VERDE
@@ -83,7 +87,7 @@ def main(caras_medias=None, para_abrir=False):
         camara.release()
         cv2.destroyAllWindows()
     if para_abrir:
-        return False
+        return None, foto
 
 
 if __name__ == "__main__":

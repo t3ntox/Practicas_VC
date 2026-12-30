@@ -5,10 +5,11 @@ Para una carpeta 'fotos' puede haber, una al lado de otra:
     fotos.boveda    la boveda cifrada y acceso.json, con el secreto cifrado
     fotos.original  solo mientras se protege: los archivos sin cifrar
 
-El secreto es la contrasena de la boveda. Es aleatorio y se guarda dos veces:
-cifrado con la contrasena de la carpeta, y cifrado por Windows junto a las caras
-medias, para abrirla con la cara. Bloqueada, la boveda queda oculta y sin permiso de
-lectura; evita miradas y borrados por descuido, pero quien use la cuenta puede quitarlo.
+El secreto es la contrasena de la boveda. Es aleatorio y es tambien la clave de
+recuperacion. acceso.json lo guarda cifrado con la contrasena de la carpeta, por si se
+pierde la base de datos, que es donde estan los permisos (datos/permisos.py).
+Bloqueada, la boveda queda oculta y sin permiso de lectura; evita miradas y borrados
+por descuido, pero quien use la cuenta puede quitarlo.
 No depende de la camara: eso esta en carpetas.py.
 
 Necesita WinFsp y Cryptomator CLI (https://github.com/cryptomator/cli, AGPL-3.0).
@@ -26,11 +27,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from ctypes import wintypes
-from hashlib import scrypt
+from hashlib import scrypt, sha256
 from pathlib import Path
 
-import numpy as np
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -96,12 +97,18 @@ def permitir_lectura(carpeta):
         permisos(ruta, "/remove:d", TODOS)
 
 
-def ocultar(carpeta):
-    """Si falla solo avisa: los datos estan cifrados igualmente."""
+def bloqueada(carpeta):
     try:
         os.listdir(ruta_boveda(carpeta))
     except PermissionError:
-        return  # ya estaba oculta
+        return True
+    return False
+
+
+def ocultar(carpeta):
+    """Si falla solo avisa: los datos estan cifrados igualmente."""
+    if bloqueada(carpeta):
+        return
     try:
         impedir_lectura(carpeta)
     except ErrorBoveda as error:
@@ -129,32 +136,48 @@ def dpapi(funcion, datos):
     entrada = Bloque(len(datos), ctypes.create_string_buffer(datos, len(datos)))
     salida = Bloque()
     if not funcion(ctypes.byref(entrada), None, None, None, None, 0, ctypes.byref(salida)):
-        raise ErrorBoveda("Windows no puede descifrar los datos de la cara: "
-                          "usa la contrasena de la carpeta")
+        raise ErrorBoveda("Windows no puede descifrar los datos: usa la contrasena")
     try:
         return ctypes.string_at(salida.datos, salida.largo)
     finally:
         kernel32.LocalFree(salida.datos)
 
 
-def cifrar_caras(caras_medias, secreto=None):
-    """Cifra las caras medias de reconocimiento.registrar() y, si se da, el secreto."""
-    caras = {postura: media.tolist() for postura, media in caras_medias.items()}
-    datos = json.dumps({"secreto": secreto, "caras": caras}).encode()
-    return dpapi(crypt32.CryptProtectData, datos)
+def cifrar_windows(datos):
+    """Cifra un diccionario; solo se puede descifrar en este equipo y con esta cuenta."""
+    return dpapi(crypt32.CryptProtectData, json.dumps(datos).encode())
 
 
-def descifrar_caras(cifrado):
-    """Devuelve el secreto (None si no se guardo) y las caras medias."""
-    datos = json.loads(dpapi(crypt32.CryptUnprotectData, cifrado))
-    caras = {postura: np.array(media) for postura, media in datos["caras"].items()}
-    return datos["secreto"], caras
+def descifrar_windows(cifrado):
+    return json.loads(dpapi(crypt32.CryptUnprotectData, cifrado))
 
 
 def cifrador(contrasena, sal):
     # scrypt es lento a proposito, para frenar a quien pruebe contrasenas.
     return AESGCM(scrypt(contrasena.encode(), salt=sal, n=2**17, r=8, p=1,
                          maxmem=2**28, dklen=32))
+
+
+def cifrar_con_contrasena(secreto, contrasena):
+    """Devuelve [sal, nonce, secreto cifrado] en base64."""
+    if len(contrasena) < LARGO_MINIMO:
+        raise ErrorBoveda(f"La contrasena debe tener al menos {LARGO_MINIMO} caracteres")
+    sal, nonce = os.urandom(16), os.urandom(12)
+    partes = sal, nonce, cifrador(contrasena, sal).encrypt(nonce, secreto.encode(), None)
+    return [base64.b64encode(parte).decode() for parte in partes]
+
+
+def descifrar_con_contrasena(partes, contrasena):
+    sal, nonce, cifrado = (base64.b64decode(parte) for parte in partes)
+    try:
+        return cifrador(contrasena, sal).decrypt(nonce, cifrado, None).decode()
+    except InvalidTag:
+        raise ErrorBoveda("Contrasena incorrecta") from None
+
+
+def huella(secreto):
+    # El secreto son 256 bits aleatorios: no se puede adivinar a partir de su huella.
+    return sha256(secreto.encode()).hexdigest()
 
 
 def leer_acceso(carpeta):
@@ -182,33 +205,30 @@ def guardar_acceso(carpeta, acceso):
     os.replace(temporal, fichero)
 
 
-def secreto_con_contrasena(carpeta, contrasena):
-    acceso = leer_acceso(carpeta)
-    sal, nonce, cifrado = (base64.b64decode(parte) for parte in acceso["contrasena"])
+def cambiar_acceso(carpeta, **cambios):
+    """Cambia datos de acceso.json (None quita el dato) y deja la boveda como estaba."""
+    acceso = {**leer_acceso(carpeta), **cambios}
+    acceso = {dato: valor for dato, valor in acceso.items() if valor is not None}
+    estaba_bloqueada = bloqueada(carpeta)
+    if estaba_bloqueada:
+        permitir_lectura(carpeta)
     try:
-        return cifrador(contrasena, sal).decrypt(nonce, cifrado, None).decode()
-    except InvalidTag:
-        raise ErrorBoveda("Contrasena incorrecta") from None
-
-
-def secreto_y_caras(carpeta):
-    """Quien llama debe comprobar la cara antes de usar el secreto."""
-    return descifrar_caras(base64.b64decode(leer_acceso(carpeta)["cara"]))
+        guardar_acceso(carpeta, acceso)
+    finally:
+        if estaba_bloqueada:
+            impedir_lectura(carpeta)
 
 
 # --- Cryptomator -------------------------------------------------------------
 
-def crear_boveda(carpeta, contrasena, caras_medias, completa):
+def crear_boveda(carpeta, contrasena, completa):
     """Crea la boveda vacia y devuelve su secreto."""
-    if len(contrasena) < LARGO_MINIMO:
-        raise ErrorBoveda(f"La contrasena debe tener al menos {LARGO_MINIMO} caracteres")
     secreto = secrets.token_urlsafe(32)
-    sal, nonce = os.urandom(16), os.urandom(12)
-    partes = sal, nonce, cifrador(contrasena, sal).encrypt(nonce, secreto.encode(), None)
     acceso = {
+        "id": str(uuid.uuid4()),  # el de la tabla carpetas; no cambia al moverla
         "completa": completa,  # False: los originales aun no se pueden borrar
-        "contrasena": [base64.b64encode(parte).decode() for parte in partes],
-        "cara": base64.b64encode(cifrar_caras(caras_medias, secreto)).decode(),
+        "contrasena": cifrar_con_contrasena(secreto, contrasena),
+        "huella": huella(secreto),  # para reconocer la clave de recuperacion
     }
     resultado = subprocess.run(
         [CLI, "create", "--password:env", VARIABLE, ruta_boveda(carpeta)],
@@ -391,18 +411,18 @@ def comprobar_sitio(carpeta):
             raise ErrorBoveda(f"Ya existe {ruta}")
 
 
-def crear(carpeta, contrasena, caras_medias):
+def crear(carpeta, contrasena):
     """Crea una carpeta nueva ya protegida. Devuelve la clave de recuperacion."""
     carpeta = absoluta(carpeta)
     comprobar_sitio(carpeta)
     if carpeta.exists():
         raise ErrorBoveda(f"Ya existe {carpeta}: usa proteger")
-    secreto = crear_boveda(carpeta, contrasena, caras_medias, completa=True)
+    secreto = crear_boveda(carpeta, contrasena, completa=True)
     ocultar(carpeta)
     return secreto
 
 
-def proteger(carpeta, contrasena, caras_medias):
+def proteger(carpeta, contrasena):
     """Cifra una carpeta existente. Devuelve la clave de recuperacion.
 
     Los originales solo se borran despues de comparar la copia cifrada con ellos.
@@ -422,7 +442,7 @@ def proteger(carpeta, contrasena, caras_medias):
 
     original = ruta_original(carpeta)
     proceso = None
-    secreto = crear_boveda(carpeta, contrasena, caras_medias, completa=False)
+    secreto = crear_boveda(carpeta, contrasena, completa=False)
     try:
         try:
             carpeta.rename(original)  # desde aqui nadie cambia los originales

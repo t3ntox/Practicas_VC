@@ -17,15 +17,22 @@ RETOS = {
     "pelota": ("Lleva la raya a la pelota", 7, 0.5),
     "izquierda": ("Gira a la izquierda", 6, 0.3),
     "derecha": ("Gira a la derecha", 6, 0.3),
-    "arriba": ("Mira hacia arriba", 6, 0.3),
+    "arriba": ("Mira arriba y sube la barbilla", 8, 0.2),
+    "parpadear": ("Parpadea 2 veces", 8, 0),
+    "boca": ("Abre la boca", 6, 0.3),
 }
 OBLIGATORIOS = ["marca", "pelota"]  # siempre sale uno
 OTROS = ["izquierda", "derecha", "arriba"]  # y dos de estos
+GESTOS = ["parpadear", "boca"]  # o de estos, si funciona MediaPipe
 
 # PROVISIONALES: por ajustar con la webcam.
 GIRO_FRENTE = 0.10
 GIRO_LADO = 0.20
-SUBIDA_ARRIBA = 0.10
+SUBIDA_ARRIBA = 0.06
+# Cuanto cambian los ojos y la boca respecto a como estaban de frente.
+OJOS_CERRADOS, OJOS_ABIERTOS = 0.30, 0.15
+BOCA_ABIERTA = 0.30
+PARPADEOS = 2
 MARCA_MINIMA, MARCA_MAXIMA = 0.20, 0.35
 MARGEN_MARCA = 0.06
 SITIOS_PELOTA = 3  # los segundos de la pelota son para cada sitio
@@ -41,10 +48,11 @@ SEGUNDOS_SIN_CARA = 0.5
 azar = secrets.SystemRandom()
 
 
-def elegir_retos():
-    otros = azar.sample(OTROS, 2)
+def elegir_retos(con_gestos=False):
+    posibles = OTROS + GESTOS if con_gestos else OTROS
+    otros = azar.sample(posibles, 2)
     while set(otros) == {"izquierda", "derecha"}:
-        otros = azar.sample(OTROS, 2)
+        otros = azar.sample(posibles, 2)
     retos = [azar.choice(OBLIGATORIOS), *otros]
     azar.shuffle(retos)
     return retos
@@ -70,9 +78,11 @@ def medir_altura(cara):
 class Retos:
     """Recuerda por que reto va. superado es None hasta que se termina."""
 
-    def __init__(self):
+    def __init__(self, con_gestos=False):
         self.superado = None
-        self.lista = elegir_retos()
+        self.con_gestos = con_gestos
+        self.gestos = None  # (ojos, boca) del ultimo fotograma
+        self.lista = elegir_retos(con_gestos)
         self.indice = 0
         self.caja = None
         self.ultima_cara = None
@@ -83,6 +93,7 @@ class Retos:
         self.en_reto = False
         self.desde = None  # desde cuando se cumple lo que se pide
         self.alturas = []
+        self.gestos_vistos = []
         self.objetivo = None
 
     def empezar_reto(self, ahora):
@@ -90,6 +101,10 @@ class Retos:
         self.desde = None
         self.inicio = ahora
         self.altura_frente = float(np.median(self.alturas))
+        if self.con_gestos:
+            self.ojos_frente, self.boca_frente = np.median(self.gestos_vistos, axis=0)
+        self.parpadeos = 0
+        self.ojos_cerrados = False
         if self.reto == "marca":
             lado = azar.choice([-1, 1])
             self.objetivo = lado * azar.uniform(MARCA_MINIMA, MARCA_MAXIMA)
@@ -110,11 +125,12 @@ class Retos:
         texto = RETOS[self.reto][0] if self.en_reto else "Mira al frente"
         return f"{self.indice + 1}/{len(self.lista)} {texto}"
 
-    def actualizar(self, cara, motivos, ahora=None):
-        """cara y motivos son los que devuelve captura_guiada.analizar()."""
+    def actualizar(self, cara, motivos, ahora=None, gestos=None):
+        """cara y motivos son los de captura_guiada.analizar() y gestos, los de Gestos.medir()."""
         if self.superado is not None:
             return
         ahora = time.monotonic() if ahora is None else ahora
+        self.gestos = gestos
         if self.cara_perdida(cara, ahora):
             self.perder_cara()
         elif self.en_reto:
@@ -148,10 +164,13 @@ class Retos:
         return ahora - self.desde >= segundos
 
     def de_frente(self, cara, motivos):
-        if cara is None or motivos or abs(dc.medir_giro(cara)) > GIRO_FRENTE:
+        sin_gestos = self.con_gestos and self.gestos is None
+        if cara is None or motivos or sin_gestos or abs(dc.medir_giro(cara)) > GIRO_FRENTE:
             self.alturas = []
+            self.gestos_vistos = []
             return False
         self.alturas.append(medir_altura(cara))
+        self.gestos_vistos.append(self.gestos)
         return True
 
     def seguir_reto(self, cara, ahora):
@@ -178,8 +197,23 @@ class Retos:
             return False
         return abs(giro - self.objetivo) <= MARGEN_PELOTA
 
+    def cumple_gesto(self, giro):
+        if self.gestos is None or abs(giro) > GIRO_LADO:
+            return False
+        ojos, boca = self.gestos
+        if self.reto == "boca":
+            return boca >= self.boca_frente + BOCA_ABIERTA
+        if ojos >= self.ojos_frente + OJOS_CERRADOS:
+            self.ojos_cerrados = True
+        elif self.ojos_cerrados and ojos <= self.ojos_frente + OJOS_ABIERTOS:
+            self.ojos_cerrados = False  # el parpadeo cuenta al volver a abrirlos
+            self.parpadeos += 1
+        return self.parpadeos >= PARPADEOS
+
     def cumple(self, cara):
         giro = dc.medir_giro(cara)
+        if self.reto in GESTOS:
+            return self.cumple_gesto(giro)
         if self.reto == "pelota":
             return self.parado_en_pelota(giro)
         if self.reto == "marca":

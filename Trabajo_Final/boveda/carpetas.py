@@ -15,6 +15,7 @@ quitar, ceder y cambiar la contrasena. Los demas entran con su cara o su contras
 """
 
 import argparse
+import os
 import sqlite3
 import uuid
 from getpass import getpass
@@ -65,7 +66,7 @@ def elegir_propietario():
     nombre = None
     if hay_personas:
         print("Mira a la camara: quien crea la carpeta es su propietario")
-        nombre, _ = reconocer(None)
+        nombre, _ = reconocer(None, con_retos=False)
     if nombre is None:
         nombre = registrar_si_falta(input("Nombre del propietario: "))
     print(f"Propietario: {nombre}")
@@ -103,7 +104,7 @@ def buscar(ruta):
         return carpeta_id, None
 
 
-def reconocer(carpeta_id, solo=None):
+def reconocer(carpeta_id, solo=None, con_retos=True):
     """Busca a los autorizados (a todos los registrados si carpeta_id es None) o solo a uno.
 
     Devuelve el nombre y la foto, si los hay.
@@ -111,13 +112,17 @@ def reconocer(carpeta_id, solo=None):
     try:
         # Se importan aqui porque cargan los modelos, y la contrasena no los necesita.
         from cara import reconocer_en_directo
+        from cara.verificar import verificar
         from datos import personas
 
         autorizados = personas.cargar_personas(carpeta_id)
         if solo is not None:
             autorizados = {nombre: caras for nombre, caras in autorizados.items()
                            if nombre == solo}
-        nombre, foto = reconocer_en_directo.main(autorizados, para_abrir=True)
+        if con_retos:
+            nombre, foto = verificar(autorizados)
+        else:
+            nombre, foto = reconocer_en_directo.main(autorizados, para_abrir=True)
     except (SystemExit, sqlite3.Error) as error:  # SystemExit: sin camara o modelos
         print(error)
         return None, None
@@ -280,6 +285,7 @@ def abrir(ruta):
     proceso = boveda.abrir(ruta, pedir_secreto(ruta))
     try:
         print(f"Abierta: {ruta}")
+        os.startfile(ruta)
         input("Pulsa Intro para bloquearla. ")
         while abiertos := boveda.cerrar(ruta, proceso):
             print("Hay archivos abiertos:", *abiertos, sep="\n  ")

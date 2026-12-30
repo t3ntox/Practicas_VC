@@ -5,7 +5,8 @@ import cv2
 from cara import captura_guiada
 from cara import detectar_caras as dc
 from cara.antisuplantacion import AntiSuplantacion
-from cara.retos import Retos, medir_altura
+from cara.gestos import Gestos
+from cara.retos import BOCA_ABIERTA, OJOS_CERRADOS, PARPADEOS, SUBIDA_ARRIBA, Retos, medir_altura
 
 VENTANA = "Retos"
 GIRO_BARRA = 0.45  # giro en los extremos de la barra
@@ -26,11 +27,32 @@ def dibujar_barra(fotograma, objetivo, giro):
     cv2.line(fotograma, (posicion(giro), y - 22), (posicion(giro), y + 22), (255, 255, 255), 4)
 
 
+def dibujar(fotograma, retos, cara, motivos, instruccion, color):
+    lineas = [instruccion]
+    if cara is not None:
+        lineas.append(f"Giro: {dc.medir_giro(cara):+.2f}  Altura: {medir_altura(cara):.2f}")
+        if retos.en_reto and retos.reto == "arriba":
+            lineas[-1] += f" (baja a {retos.altura_frente - SUBIDA_ARRIBA:.2f})"
+        if retos.en_reto and retos.gestos is not None:
+            ojos, boca = retos.gestos
+            if retos.reto == "parpadear":
+                lineas.append(f"Parpadeos: {retos.parpadeos}/{PARPADEOS}  Ojos: {ojos:.2f}"
+                              f" (cerrados: {retos.ojos_frente + OJOS_CERRADOS:.2f})")
+            elif retos.reto == "boca":
+                lineas.append(f"Boca: {boca:.2f} (sube a {retos.boca_frente + BOCA_ABIERTA:.2f})")
+        if retos.objetivo is not None:
+            dibujar_barra(fotograma, retos.objetivo, dc.medir_giro(cara))
+    if not retos.en_reto:
+        lineas += motivos
+    dc.escribir(fotograma, lineas, color)
+
+
 def main():
     """Devuelve True si se superan, False si no y None si se cierra antes."""
     detector = dc.crear_detector()
     antisuplantacion = AntiSuplantacion()
-    retos = Retos()
+    gestos = Gestos()
+    retos = Retos(gestos.disponible)
     camara = cv2.VideoCapture(dc.CAMARA)
     try:
         if not camara.isOpened():
@@ -42,7 +64,7 @@ def main():
             fotograma = cv2.flip(fotograma, 1)
             cara, motivos = captura_guiada.analizar(detector, antisuplantacion, fotograma)
             indice, objetivo = retos.indice, retos.objetivo
-            retos.actualizar(cara, motivos)
+            retos.actualizar(cara, motivos, gestos=gestos.medir(fotograma, cara))
             if retos.superado is not None:
                 sonido = captura_guiada.SONIDO_FIN if retos.superado else SONIDO_FALLO
                 captura_guiada.sonar(sonido)
@@ -51,14 +73,8 @@ def main():
             elif objetivo is not None and retos.objetivo != objetivo:
                 captura_guiada.sonar(captura_guiada.SONIDO_CAPTURA)  # la pelota salta
 
-            lineas = [retos.instruccion]
-            if cara is not None:
-                lineas.append(f"Giro: {dc.medir_giro(cara):+.2f}  Altura: {medir_altura(cara):.2f}")
-                if retos.objetivo is not None:
-                    dibujar_barra(fotograma, retos.objetivo, dc.medir_giro(cara))
-            if not retos.en_reto:
-                lineas += motivos
-            dc.escribir(fotograma, lineas, dc.ROJO if retos.superado is False else dc.VERDE)
+            color = dc.ROJO if retos.superado is False else dc.VERDE
+            dibujar(fotograma, retos, cara, motivos, retos.instruccion, color)
             cv2.imshow(VENTANA, fotograma)
             # Al terminar se deja el resultado dos segundos en pantalla.
             tecla = cv2.waitKey(1 if retos.superado is None else 2000) & 0xFF
@@ -67,6 +83,7 @@ def main():
                 break
     finally:
         camara.release()
+        gestos.cerrar()
         cv2.destroyAllWindows()
     return retos.superado
 

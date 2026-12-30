@@ -8,8 +8,8 @@ import sys
 from getpass import getpass
 
 from cara import captura_guiada
-from cara import reconocer_en_directo
 from cara import reconocimiento as rc
+from cara.verificar import verificar
 from datos import permisos
 from datos import personas as pe
 from datos.base import limpiar_nombre
@@ -44,7 +44,7 @@ def repetir_captura(nombre):
     reconocida = None
     personas = pe.cargar_personas()
     if nombre in personas:
-        reconocida, _ = reconocer_en_directo.main({nombre: personas[nombre]}, para_abrir=True)
+        reconocida, _ = verificar({nombre: personas[nombre]})
     if not reconocida and not permisos.es_su_contrasena(
             nombre, getpass(f"Contrasena personal de {nombre} o de una carpeta suya: ")):
         raise ValueError("No se ha podido comprobar que eres esa persona")
